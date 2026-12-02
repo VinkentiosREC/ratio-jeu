@@ -86,9 +86,11 @@
 
   function get() {
     return fetch(API + '?game=' + GAME + '&mode=' + MODE, { signal: tmo(6000), cache: 'no-store' })
-      .then(r => { if (!r.ok) throw 0; return r.json() }).then(j => ({ online: true, scores: j.scores || [] }))
-      .catch(() => ({ online: false, scores: ls.get(LKEY, []) }));
+      .then(r => { if (!r.ok) throw 0; return r.json() }).then(j => ({ online: true, scores: clean(j.scores) }))
+      .catch(() => ({ online: false, scores: clean(ls.get(LKEY, [])) }));
   }
+  // les scores viennent d'Internet : on ne garde que des valeurs sûres
+  const clean = l => (Array.isArray(l) ? l : []).slice(0, 100).map(e => ({ name: norm(e && e.name) || 'ANONYME', score: Math.max(0, Math.min(99999, Math.floor(Number(e && e.score) || 0))), rank: e && TIERS[e.rank] ? e.rank : 'D', at: Number(e && e.at) || 0 }));
   function localAdd(e) { const l = ls.get(LKEY, []); l.push(e); l.sort((a, b) => b.score - a.score || a.at - b.at); ls.set(LKEY, l.slice(0, 50)); return l }
   function post(e) {
     return fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ game: GAME, name: e.name, score: e.score, rank: e.rank, mode: MODE, ms: e.ms }), signal: tmo(8000) })
@@ -176,4 +178,58 @@
     };
     if (!G && document.body.classList.contains('homew')) renderHome();
   } catch (e) { }
+})();
+
+/* ===== Musique d'ambiance (une piste par phase) + lien avec le calendrier ===== */
+(function () {
+  const TRACKS = { fil: 'musique/fil.mp3', journee: 'musique/journee.mp3', nuit: 'musique/nuit.mp3', vote: 'musique/vote.mp3' }, STING = 'musique/supprime.mp3', VOL = .32;
+  try { if (SET.music === undefined) SET.music = true } catch (e) { }
+  const on = () => { try { return SET.music !== false } catch (e) { return true } };
+  let ctx = null, unlocked = false, cur = null, want = 'fil';
+  const decks = [0, 1].map(() => { const a = new Audio(); a.loop = true; a.preload = 'none'; return { a, g: null, track: null } });
+  const sting = { a: new Audio(), g: null };
+  function wire(d) { if (!ctx || d.g) return; try { const src = ctx.createMediaElementSource(d.a); d.g = ctx.createGain(); d.g.gain.value = 0; src.connect(d.g); d.g.connect(ctx.destination) } catch (e) { d.g = null } }
+  function level(d, v, t) { if (d.g) { const n = ctx.currentTime; d.g.gain.cancelScheduledValues(n); d.g.gain.setValueAtTime(d.g.gain.value, n); d.g.gain.linearRampToValueAtTime(v, n + t) } else { try { d.a.volume = v } catch (e) { } } }
+  function play(name) {
+    want = name; if (!unlocked || !on() || document.hidden) return;
+    if (cur && cur.track === name) { if (cur.a.paused) cur.a.play().catch(() => { }); return }
+    const next = decks.find(d => d !== cur), prev = cur;
+    if (next.track !== name) { next.a.src = TRACKS[name]; next.track = name }
+    wire(next); level(next, 0, 0); next.a.play().then(() => level(next, VOL, 1.4)).catch(() => { });
+    if (prev) { level(prev, 0, 1.2); setTimeout(() => { if (cur !== prev) prev.a.pause() }, 1300) }
+    cur = next;
+  }
+  function stopAll() { decks.forEach(d => { level(d, 0, .4); setTimeout(() => d.a.pause(), 450) }); cur = null }
+  function playSting() {
+    if (!unlocked || !on()) return;
+    try { sting.a.src = STING; if (ctx && !sting.g) { const src = ctx.createMediaElementSource(sting.a); sting.g = ctx.createGain(); sting.g.gain.value = .5; src.connect(sting.g); sting.g.connect(ctx.destination) } else if (!ctx) sting.a.volume = .5; sting.a.currentTime = 0; sting.a.play().catch(() => { }) } catch (e) { }
+    if (cur) { level(cur, VOL * .25, .3); setTimeout(() => cur && level(cur, VOL, 2), 9000) }
+  }
+  function unlock() {
+    if (unlocked) return; unlocked = true;
+    try { const C = window.AudioContext || window.webkitAudioContext; if (C) { ctx = new C(); ctx.resume && ctx.resume() } } catch (e) { ctx = null }
+    play(want);
+  }
+  ['pointerdown', 'keydown', 'touchend'].forEach(ev => addEventListener(ev, unlock, { capture: true, passive: true }));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) decks.forEach(d => d.a.pause()); else if (cur && on()) cur.a.play().catch(() => { }) });
+  const pick = t => /Vote|Cancel/.test(t) ? 'vote' : /Nuit/.test(t) ? 'nuit' : /Verdict/.test(t) ? 'fil' : /Jour|Matin|Débat/.test(t) ? 'journee' : 'fil';
+  try {
+    const ph = document.getElementById('phase');
+    const upd = () => play(pick(ph.textContent || ''));
+    new MutationObserver(upd).observe(ph, { childList: true, subtree: true, characterData: true }); upd();
+    const st = document.getElementById('stage'); let seen = null;
+    new MutationObserver(() => { const sp = st.querySelector('.stamp'); if (sp && sp !== seen && /Supprim/i.test(sp.textContent)) { seen = sp; playSting() } }).observe(st, { childList: true });
+  } catch (e) { }
+  // réglage « Musique »
+  try {
+    const _set = openSettings;
+    openSettings = function () { const r = _set.apply(this, arguments); try { const row = document.querySelector('#modal .setrow'); if (row && !document.querySelector('[data-val="music"]')) row.insertAdjacentHTML('beforebegin', `<div class="setrow"><div><b>Musique</b><small>Une ambiance par phase : fil, nuit, journée, vote.</small></div><button class="tog" type="button" role="switch" aria-checked="${on()}" aria-label="Musique" data-act="setopt" data-val="music"><i></i></button></div>`) } catch (e) { } return r };
+    GLOBAL.settings = openSettings;
+    const _opt = GLOBAL.setopt;
+    GLOBAL.setopt = k => { _opt(k); if (k === 'music') { if (on()) { const w = want; cur = null; play(w) } else stopAll() } };
+  } catch (e) { }
+  // calendrier : début et fin de partie signalés à la page parente (même convention que les autres jeux)
+  const report = (ev, d) => { const m = Object.assign({ type: 'mp-calendrier', game: 'ratio', ev, t: Date.now() }, d || {}); try { if (window.parent && window.parent !== window) window.parent.postMessage(m, '*') } catch (e) { } if (ev === 'end') try { localStorage.setItem('mp-cal:ratio', JSON.stringify(m)) } catch (e) { } };
+  try { const _run = runGame; runGame = function () { report('start'); return _run.apply(this, arguments) } } catch (e) { }
+  try { const _end = screenEnd; screenEnd = function () { try { const h = G.humans.map(P), won = h.some(p => p.camp === G.winner); report('end', { win: won, score: Math.max(0, ...h.map(p => p.nights || 0)) }) } catch (e) { } return _end.apply(this, arguments) } } catch (e) { }
 })();
